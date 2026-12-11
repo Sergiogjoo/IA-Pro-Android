@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.sergiogjoo.iapro.data.AppDatabase
 import com.sergiogjoo.iapro.data.ChatEntity
 import com.sergiogjoo.iapro.data.MessageEntity
+import com.sergiogjoo.iapro.data.SecureApiKeyStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -109,15 +110,22 @@ class ChatViewModel : ViewModel() {
 
     fun loadApiKey(context: Context) {
         viewModelScope.launch {
-            apiKey.value = context.dataStore.data
+            val stored = context.dataStore.data
                 .map { it[stringPreferencesKey("gemini_api_key")] ?: "" }.first()
+            val decrypted = SecureApiKeyStore.decrypt(stored).ifBlank {
+                stored.takeIf { it.isNotBlank() && !it.contains(":") }.orEmpty()
+            }
+            apiKey.value = decrypted
+            if (decrypted.isNotBlank() && !stored.contains(":")) {
+                context.dataStore.edit { it[stringPreferencesKey("gemini_api_key")] = SecureApiKeyStore.encrypt(decrypted) }
+            }
         }
     }
 
     fun saveApiKey(context: Context, key: String) {
         val cleanKey = key.trim()
         viewModelScope.launch {
-            context.dataStore.edit { it[stringPreferencesKey("gemini_api_key")] = cleanKey }
+            context.dataStore.edit { it[stringPreferencesKey("gemini_api_key")] = SecureApiKeyStore.encrypt(cleanKey) }
             apiKey.value = cleanKey
             showSettings.value = false
             statusMessage.value = if (cleanKey.isBlank()) "API Key eliminada" else "API Key guardada"
