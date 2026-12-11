@@ -12,6 +12,7 @@ data class ChatEntity(
 
 @Entity(
     tableName = "messages",
+    indices = [Index(value = ["chatId"])],
     foreignKeys = [ForeignKey(
         entity = ChatEntity::class,
         parentColumns = ["id"],
@@ -39,7 +40,7 @@ interface ChatDao {
     @Delete
     suspend fun deleteChat(chat: ChatEntity)
 
-    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY timestamp ASC, id ASC")
     fun getMessages(chatId: Long): Flow<List<MessageEntity>>
 
     @Insert

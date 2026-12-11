@@ -12,230 +12,252 @@ import androidx.lifecycle.viewModelScope
 import com.sergiogjoo.iapro.data.AppDatabase
 import com.sergiogjoo.iapro.data.ChatEntity
 import com.sergiogjoo.iapro.data.MessageEntity
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+private const val MAX_MESSAGE_LENGTH = 10_000
+private const val TEXT_MODEL = "gemini-2.0-flash"
+private const val IMAGE_MODEL = "gemini-2.5-flash-image"
 
 data class Message(
     val text: String,
     val isUser: Boolean,
     val imageBase64: String? = null,
-    val id: Long = System.currentTimeMillis()
+    val id: Long = System.nanoTime()
 )
 
 enum class ChatMode(val label: String) {
-    PRO("Pro"),
-    ANALISIS("Análisis"),
-    RESUMEN("Resumen"),
-    CREATIVO("Creativo"),
-    CODIGO("Código"),
-    APP_WEB("App Web"),
-    APP_ANDROID("App Android"),
-    CORREGIR("Corregir errores"),
-    LOGO("Logo / Imagen")
+    PRO("Pro"), ANALISIS("Análisis"), RESUMEN("Resumen"), CREATIVO("Creativo"),
+    CODIGO("Código"), APP_WEB("App Web"), APP_ANDROID("App Android"),
+    CORREGIR("Corregir errores"), LOGO("Logo / Imagen")
 }
 
 val Context.dataStore by preferencesDataStore(name = "settings")
 
 class ChatViewModel : ViewModel() {
-
-    val messages = mutableStateListOf(
-        Message(
-            text = "IA Pro Premium\n\nHistorial guardado automáticamente.\nTema claro/oscuro disponible en Ajustes.\n\nModos: Apps Web, Android, Corregir errores, Logos...",
-            isUser = false
-        )
-    )
-
-    var currentMode = mutableStateOf(ChatMode.PRO)
-    var isLoading = mutableStateOf(false)
-    var inputText = mutableStateOf("")
-    var apiKey = mutableStateOf("")
-    var showSettings = mutableStateOf(false)
-    var darkTheme = mutableStateOf(true)
-    var currentChatId = mutableStateOf(0L)
+    val messages = mutableStateListOf<Message>()
+    val currentMode = mutableStateOf(ChatMode.PRO)
+    val isLoading = mutableStateOf(false)
+    val isInitialized = mutableStateOf(false)
+    val inputText = mutableStateOf("")
+    val apiKey = mutableStateOf("")
+    val showSettings = mutableStateOf(false)
+    val darkTheme = mutableStateOf(true)
+    val currentChatId = mutableStateOf(0L)
+    val statusMessage = mutableStateOf("")
 
     private lateinit var database: AppDatabase
     private val client = OkHttpClient.Builder()
-        .connectTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
     private val json = Json { ignoreUnknownKeys = true }
 
+    init {
+        messages.add(Message("Bienvenido a IA Pro Premium. Configura tu API Key en Ajustes para comenzar.", false))
+    }
+
     fun initDatabase(context: Context) {
+        if (isInitialized.value) return
         database = AppDatabase.getDatabase(context)
         viewModelScope.launch {
-            // Cargar tema
-            val isDark = context.dataStore.data.map { it[booleanPreferencesKey("dark_theme")] ?: true }.first()
-            darkTheme.value = isDark
-
-            // Cargar o crear chat
-            val chats = database.chatDao().getAllChats().first()
-            if (chats.isEmpty()) {
-                val id = database.chatDao().insertChat(ChatEntity(title = "Nuevo chat"))
-                currentChatId.value = id
-            } else {
-                currentChatId.value = chats.first().id
-                loadMessages(chats.first().id)
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    darkTheme.value = context.dataStore.data
+                        .map { it[booleanPreferencesKey("dark_theme")] ?: true }.first()
+                    val chats = database.chatDao().getAllChats().first()
+                    if (chats.isEmpty()) {
+                        currentChatId.value = database.chatDao().insertChat(ChatEntity(title = "Nuevo chat"))
+                    } else {
+                        currentChatId.value = chats.first().id
+                        loadMessages(chats.first().id)
+                    }
+                }
+                isInitialized.value = true
+            }.onFailure {
+                statusMessage.value = "No se pudo cargar el historial."
             }
         }
     }
 
     private suspend fun loadMessages(chatId: Long) {
-        val msgs = database.chatDao().getMessages(chatId).first()
+        val stored = database.chatDao().getMessages(chatId).first()
         messages.clear()
-        if (msgs.isEmpty()) {
-            messages.add(Message("Nuevo chat iniciado.", false))
+        if (stored.isEmpty()) {
+            messages.add(Message("Nuevo chat iniciado. ¿En qué puedo ayudarte?", false))
         } else {
-            msgs.forEach {
-                messages.add(Message(it.text, it.isUser, it.imageBase64, it.id))
-            }
+            stored.forEach { messages.add(Message(it.text, it.isUser, it.imageBase64, it.id)) }
         }
     }
 
     fun loadApiKey(context: Context) {
         viewModelScope.launch {
-            val key = context.dataStore.data.map { it[stringPreferencesKey("gemini_api_key")] ?: "" }.first()
-            apiKey.value = key
+            apiKey.value = context.dataStore.data
+                .map { it[stringPreferencesKey("gemini_api_key")] ?: "" }.first()
         }
     }
 
     fun saveApiKey(context: Context, key: String) {
+        val cleanKey = key.trim()
         viewModelScope.launch {
-            context.dataStore.edit { prefs ->
-                prefs[stringPreferencesKey("gemini_api_key")] = key.trim()
-            }
-            apiKey.value = key.trim()
+            context.dataStore.edit { it[stringPreferencesKey("gemini_api_key")] = cleanKey }
+            apiKey.value = cleanKey
             showSettings.value = false
+            statusMessage.value = if (cleanKey.isBlank()) "API Key eliminada" else "API Key guardada"
         }
     }
 
     fun toggleTheme(context: Context) {
+        val newValue = !darkTheme.value
+        darkTheme.value = newValue
         viewModelScope.launch {
-            val newValue = !darkTheme.value
-            darkTheme.value = newValue
             context.dataStore.edit { it[booleanPreferencesKey("dark_theme")] = newValue }
         }
     }
 
     fun sendMessage(context: Context) {
         val text = inputText.value.trim()
-        if (text.isEmpty() || isLoading.value) return
-
-        val userMsg = Message(text = text, isUser = true)
-        messages.add(userMsg)
+        if (text.isEmpty() || text.length > MAX_MESSAGE_LENGTH || isLoading.value || !isInitialized.value) return
+        val chatId = currentChatId.value
+        messages.add(Message(text, true))
         inputText.value = ""
         isLoading.value = true
+        statusMessage.value = ""
 
         viewModelScope.launch {
-            // Guardar mensaje usuario
-            database.chatDao().insertMessage(
-                MessageEntity(chatId = currentChatId.value, text = text, isUser = true)
-            )
-
-            val result = if (apiKey.value.isNotBlank()) {
-                when (currentMode.value) {
-                    ChatMode.LOGO -> generateImage(text)
-                    else -> callGeminiText(text, currentMode.value)
-                }
-            } else {
-                delay(800)
-                Pair("Agrega tu API Key en Ajustes para usar Gemini.", null)
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    database.chatDao().insertMessage(MessageEntity(chatId = chatId, text = text, isUser = true))
+                    if (apiKey.value.isBlank()) {
+                        ResultText("Añade tu API Key de Gemini en Ajustes para activar la IA.")
+                    } else if (currentMode.value == ChatMode.LOGO) {
+                        generateImage(text)
+                    } else {
+                        callGeminiText(text, currentMode.value)
+                    }
+                }.getOrElse { ResultText("No se pudo procesar la solicitud. Revisa tu conexión y la API Key.") }
             }
-
-            val botMsg = Message(text = result.first, isUser = false, imageBase64 = result.second)
-            messages.add(botMsg)
-
-            // Guardar respuesta
-            database.chatDao().insertMessage(
-                MessageEntity(
-                    chatId = currentChatId.value,
-                    text = result.first,
-                    isUser = false,
-                    imageBase64 = result.second
+            messages.add(Message(result.text, false, result.imageBase64))
+            withContext(Dispatchers.IO) {
+                database.chatDao().insertMessage(
+                    MessageEntity(chatId = chatId, text = result.text, isUser = false, imageBase64 = result.imageBase64)
                 )
-            )
+            }
             isLoading.value = false
         }
     }
 
-    private suspend fun generateImage(prompt: String): Pair<String, String?> {
-        return try {
-            val requestBody = """
-                {
-                  "contents": [{
-                    "parts": [{"text": "Generate a high quality logo or image: $prompt. Clean, professional, modern design."}]
-                  }],
-                  "generationConfig": {
-                    "responseModalities": ["IMAGE"],
-                    "imageConfig": { "aspectRatio": "1:1" }
-                  }
-                }
-            """.trimIndent()
-
-            val request = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${apiKey.value}")
-                .post(requestBody.toRequestBody("application/json".toMediaType()))
-                .build()
-
-            val response = client.newCall(request).execute()
-            val body = response.body?.string() ?: return Pair("Error", null)
-            if (!response.isSuccessful) return Pair("Error imagen", null)
-
-            val geminiResp = json.decodeFromString<GeminiImageResponse>(body)
-            val data = geminiResp.candidates?.firstOrNull()?.content?.parts
-                ?.firstOrNull { it.inlineData != null }?.inlineData?.data
-            if (data != null) Pair("Imagen generada:", data) else Pair("No se pudo generar.", null)
-        } catch (e: Exception) {
-            Pair("Error: ${e.message}", null)
+    fun newChat() {
+        if (!isInitialized.value || isLoading.value) return
+        viewModelScope.launch {
+            val id = withContext(Dispatchers.IO) { database.chatDao().insertChat(ChatEntity(title = "Nuevo chat")) }
+            currentChatId.value = id
+            messages.clear()
+            messages.add(Message("Nuevo chat iniciado. ¿En qué puedo ayudarte?", false))
         }
     }
 
-    private suspend fun callGeminiText(userText: String, mode: ChatMode): Pair<String, String?> {
+    fun clearCurrentChat() {
+        if (!isInitialized.value || isLoading.value) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { database.chatDao().clearMessages(currentChatId.value) }
+            messages.clear()
+            messages.add(Message("Conversación limpiada. ¿Qué hacemos ahora?", false))
+            statusMessage.value = "Conversación limpiada"
+        }
+    }
+
+    private fun generateImage(prompt: String): ResultText {
+        return try {
+            val body = buildJsonObject {
+                putJsonArray("contents") {
+                    add(buildJsonObject {
+                        putJsonArray("parts") {
+                            add(buildJsonObject { put("text", "Generate a high quality logo or image: $prompt. Clean, professional, modern design.") })
+                        }
+                    })
+                }
+                putJsonObject("generationConfig") {
+                    putJsonArray("responseModalities") { add(JsonPrimitive("IMAGE")) }
+                    putJsonObject("imageConfig") { put("aspectRatio", "1:1") }
+                }
+            }.toString()
+            val response = executeGemini(IMAGE_MODEL, body)
+            val data = json.decodeFromString<GeminiImageResponse>(response)
+                .candidates?.firstOrNull()?.content?.parts?.firstOrNull { it.inlineData != null }
+                ?.inlineData?.data
+            if (data != null) ResultText("Imagen generada:", data) else ResultText("No se pudo generar la imagen.")
+        } catch (_: Exception) {
+            ResultText("No se pudo generar la imagen. Comprueba la API Key y vuelve a intentarlo.")
+        }
+    }
+
+    private fun callGeminiText(userText: String, mode: ChatMode): ResultText {
         return try {
             val systemPrompt = when (mode) {
-                ChatMode.APP_WEB -> "Genera una aplicación web COMPLETA en un solo archivo HTML (CSS y JS embebidos). Moderna y funcional."
-                ChatMode.APP_ANDROID -> "Genera código Android completo con Kotlin + Jetpack Compose. Estructura clara y funcional."
-                ChatMode.CORREGIR -> "Analiza el error, explica la causa y da el código corregido."
-                ChatMode.CODIGO -> "Proporciona código limpio y comentado."
-                else -> "Responde de forma profesional y útil."
+                ChatMode.APP_WEB -> "Genera una aplicación web completa en un solo archivo HTML, moderna y funcional."
+                ChatMode.APP_ANDROID -> "Genera código Android completo con Kotlin y Jetpack Compose, claro y funcional."
+                ChatMode.CORREGIR -> "Analiza el error, explica la causa y entrega el código corregido."
+                ChatMode.CODIGO -> "Proporciona código limpio, seguro y comentado."
+                ChatMode.RESUMEN -> "Resume con precisión y estructura la información importante."
+                ChatMode.ANALISIS -> "Analiza el problema paso a paso y ofrece recomendaciones prácticas."
+                ChatMode.CREATIVO -> "Responde con ideas originales, útiles y bien organizadas."
+                else -> "Responde de forma profesional, precisa y útil."
             }
-
-            val requestBody = """
-                {
-                  "contents": [{"parts": [{"text": "$systemPrompt\n\n$userText"}]}],
-                  "generationConfig": {"temperature": 0.6, "maxOutputTokens": 8192}
+            val body = buildJsonObject {
+                putJsonArray("contents") {
+                    add(buildJsonObject {
+                        putJsonArray("parts") {
+                            add(buildJsonObject { put("text", "$systemPrompt\n\n$userText") })
+                        }
+                    })
                 }
-            """.trimIndent()
-
-            val request = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey.value}")
-                .post(requestBody.toRequestBody("application/json".toMediaType()))
-                .build()
-
-            val response = client.newCall(request).execute()
-            val body = response.body?.string() ?: return Pair("Error", null)
-            if (!response.isSuccessful) return Pair("Error API", null)
-
-            val resp = json.decodeFromString<GeminiResponse>(body)
-            val text = resp.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text ?: "Sin respuesta"
-            Pair(text, null)
-        } catch (e: Exception) {
-            Pair("Error: ${e.message}", null)
+                putJsonObject("generationConfig") {
+                    put("temperature", 0.6)
+                    put("maxOutputTokens", 8192)
+                }
+            }.toString()
+            val text = json.decodeFromString<GeminiResponse>(executeGemini(TEXT_MODEL, body))
+                .candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text
+            ResultText(text?.takeIf { it.isNotBlank() } ?: "La IA no devolvió contenido.")
+        } catch (_: Exception) {
+            ResultText("No se pudo conectar con Gemini. Revisa tu conexión y la API Key.")
         }
     }
 
-    fun setMode(mode: ChatMode) {
-        currentMode.value = mode
+    private fun executeGemini(model: String, requestBody: String): String {
+        val request = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${apiKey.value}")
+            .post(requestBody.toRequestBody("application/json".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw IOException("Gemini HTTP ${response.code}")
+            return body
+        }
     }
+
+    fun setMode(mode: ChatMode) { currentMode.value = mode }
 }
+
+data class ResultText(val text: String, val imageBase64: String? = null)
 
 @Serializable data class GeminiResponse(val candidates: List<Candidate>? = null)
 @Serializable data class GeminiImageResponse(val candidates: List<ImageCandidate>? = null)
