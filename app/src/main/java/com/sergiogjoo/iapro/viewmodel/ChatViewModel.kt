@@ -143,6 +143,11 @@ class ChatViewModel : ViewModel() {
     fun sendMessage(context: Context) {
         val text = inputText.value.trim()
         if (text.isEmpty() || text.length > MAX_MESSAGE_LENGTH || isLoading.value || !isInitialized.value) return
+        if (apiKey.value.isBlank()) {
+            showSettings.value = true
+            statusMessage.value = "Configura tu API Key de Gemini antes de enviar un mensaje."
+            return
+        }
         val chatId = currentChatId.value
         messages.add(Message(text, true))
         inputText.value = ""
@@ -153,14 +158,12 @@ class ChatViewModel : ViewModel() {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     database.chatDao().insertMessage(MessageEntity(chatId = chatId, text = text, isUser = true))
-                    if (apiKey.value.isBlank()) {
-                        ResultText("Añade tu API Key de Gemini en Ajustes para activar la IA.")
-                    } else if (currentMode.value == ChatMode.LOGO) {
+                    if (currentMode.value == ChatMode.LOGO) {
                         generateImage(text)
                     } else {
                         callGeminiText(text, currentMode.value)
                     }
-                }.getOrElse { ResultText("No se pudo procesar la solicitud. Revisa tu conexión y la API Key.") }
+                }.getOrElse { ResultText("No se pudo procesar la solicitud. Revisa tu conexión e inténtalo de nuevo.") }
             }
             messages.add(Message(result.text, false, result.imageBase64))
             withContext(Dispatchers.IO) {
@@ -212,8 +215,12 @@ class ChatViewModel : ViewModel() {
                 .candidates?.firstOrNull()?.content?.parts?.firstOrNull { it.inlineData != null }
                 ?.inlineData?.data
             if (data != null) ResultText("Imagen generada:", data) else ResultText("No se pudo generar la imagen.")
+        } catch (error: GeminiApiException) {
+            ResultText(geminiErrorMessage(error.statusCode))
+        } catch (_: IOException) {
+            ResultText("No hay conexión a internet. Comprueba tu red y vuelve a intentarlo.")
         } catch (_: Exception) {
-            ResultText("No se pudo generar la imagen. Comprueba la API Key y vuelve a intentarlo.")
+            ResultText("No se pudo generar la imagen. Vuelve a intentarlo.")
         }
     }
 
@@ -245,9 +252,22 @@ class ChatViewModel : ViewModel() {
             val text = json.decodeFromString<GeminiResponse>(executeGemini(TEXT_MODEL, body))
                 .candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text
             ResultText(text?.takeIf { it.isNotBlank() } ?: "La IA no devolvió contenido.")
+        } catch (error: GeminiApiException) {
+            ResultText(geminiErrorMessage(error.statusCode))
+        } catch (_: IOException) {
+            ResultText("No hay conexión a internet. Comprueba tu red y vuelve a intentarlo.")
         } catch (_: Exception) {
-            ResultText("No se pudo conectar con Gemini. Revisa tu conexión y la API Key.")
+            ResultText("Gemini devolvió una respuesta que la app no pudo interpretar.")
         }
+    }
+
+    private fun geminiErrorMessage(statusCode: Int): String = when (statusCode) {
+        400 -> "Gemini rechazó la solicitud. Comprueba el modelo o el contenido del mensaje."
+        401, 403 -> "La API Key no es válida o no tiene permisos. Revisa tu clave en Ajustes."
+        404 -> "El modelo de Gemini no está disponible para esta API Key."
+        429 -> "Se alcanzó el límite de Gemini. Espera unos segundos y vuelve a intentarlo."
+        in 500..599 -> "Gemini está temporalmente fuera de servicio. Inténtalo más tarde."
+        else -> "Gemini devolvió un error ($statusCode). Revisa tu API Key e inténtalo de nuevo."
     }
 
     private fun executeGemini(model: String, requestBody: String): String {
@@ -257,13 +277,15 @@ class ChatViewModel : ViewModel() {
             .build()
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw IOException("Gemini HTTP ${response.code}")
+            if (!response.isSuccessful) throw GeminiApiException(response.code)
             return body
         }
     }
 
     fun setMode(mode: ChatMode) { currentMode.value = mode }
 }
+
+private class GeminiApiException(val statusCode: Int) : IOException("Gemini HTTP $statusCode")
 
 data class ResultText(val text: String, val imageBase64: String? = null)
 
